@@ -1,0 +1,7 @@
+vvp build/sim +hex=build/demo.hex
+[load] 46 个 word
+Hello, RISC-V!
+sum(1..10) = 55  OK
+
+[exit] code=0, cycles=222
+sim/tb_cpu.v:95: $finish called at 2255000 (1ps)

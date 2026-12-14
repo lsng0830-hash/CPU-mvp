@@ -1,0 +1,6 @@
+vvp build/sim +hex=build/test.hex
+[load] 236 个 word
+fail=0x00000000
+
+[exit] code=0, cycles=388
+sim/tb_cpu.v:95: $finish called at 3915000 (1ps)

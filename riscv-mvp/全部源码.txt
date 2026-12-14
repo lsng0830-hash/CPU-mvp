@@ -1,0 +1,1548 @@
+
+
+===== rtl/rv32i_cpu.v =====
+
+//=============================================================================
+// rv32i_cpu.v - 极简单周期 RV32I CPU (MVP)
+//
+// 结构: 单周期流水 (取指/译码/执行/访存/写回都在一拍内完成)
+//       PC 是字节地址, 指令存储器与数据存储器分离 (哈佛结构)
+// 指令子集 (RV32I 去掉 FENCE / ECALL / CSR / 异常):
+//   LUI AUIPC JAL JALR
+//   BEQ BNE BLT BGE BLTU BGEU
+//   LB LH LW LBU LHU  /  SB SH SW
+//   ADDI SLTI SLTIU XORI ORI ANDI SLLI SRLI SRAI
+//   ADD SUB SLL SLT SLTU XOR SRL SRA OR AND
+//
+// 说明: 未实现的 opcode 当成 NOP; 无中断/异常; halt=1 时 CPU 冻结
+//=============================================================================
+`default_nettype none
+
+module rv32i_cpu (
+    input  wire        clk,
+    input  wire        rst_n,       // 低电平有效复位
+    input  wire        halt,        // 1 = 冻结 CPU (程序已退出)
+
+    output wire [31:0] iaddr,       // 指令地址
+    input  wire [31:0] inst,        // 指令数据
+
+    output reg  [31:0] daddr,       // 数据地址
+    output reg  [31:0] dwdata,      // 写数据
+    output reg  [3:0]  dwstrb,      // 字节写使能
+    output reg         dwe,         // 写使能
+    input  wire [31:0] drdata       // 读数据
+);
+
+    //-------------------------------------------------------------------------
+    // 架构状态
+    //-------------------------------------------------------------------------
+    reg [31:0] pc;
+    reg [31:0] regs [0:31];         // x1..x31, x0 恒为 0
+
+    assign iaddr = pc;
+
+    //-------------------------------------------------------------------------
+    // 译码 (字段拆分 + 立即数生成)
+    //-------------------------------------------------------------------------
+    wire [6:0] opcode = inst[6:0];
+    wire [4:0] rd     = inst[11:7];
+    wire [2:0] funct3 = inst[14:12];
+    wire [4:0] rs1    = inst[19:15];
+    wire [4:0] rs2    = inst[24:20];
+    wire [6:0] funct7 = inst[31:25];
+
+    localparam [6:0] OP_RTYPE  = 7'b0110011,
+                     OP_ITYPE  = 7'b0010011,
+                     OP_LOAD   = 7'b0000011,
+                     OP_STORE  = 7'b0100011,
+                     OP_BRANCH = 7'b1100011,
+                     OP_LUI    = 7'b0110111,
+                     OP_AUIPC  = 7'b0010111,
+                     OP_JAL    = 7'b1101111,
+                     OP_JALR   = 7'b1100111;
+
+    wire [31:0] imm_i = {{20{inst[31]}}, inst[31:20]};
+    wire [31:0] imm_s = {{20{inst[31]}}, inst[31:25], inst[11:7]};
+    wire [31:0] imm_b = {{20{inst[31]}}, inst[7], inst[30:25], inst[11:8], 1'b0};
+    wire [31:0] imm_u = {inst[31:12], 12'b0};
+    wire [31:0] imm_j = {{12{inst[31]}}, inst[19:12], inst[20], inst[30:21], 1'b0};
+
+    wire [31:0] rs1_v = (rs1 == 5'd0) ? 32'b0 : regs[rs1];
+    wire [31:0] rs2_v = (rs2 == 5'd0) ? 32'b0 : regs[rs2];
+
+    //-------------------------------------------------------------------------
+    // 组合逻辑: ALU / 访存 / 分支 / 下一条 PC
+    //-------------------------------------------------------------------------
+    reg [31:0] wb;                  // 写回数据
+    reg        rf_we;               // 寄存器写使能
+    reg [31:0] pc_next;
+    reg [31:0] lane;                // 按地址低位对齐后的读数据 (load 用)
+
+    always @* begin
+        wb      = 32'b0;
+        rf_we   = 1'b0;
+        daddr   = 32'b0;
+        dwdata  = 32'b0;
+        dwstrb  = 4'b0000;
+        dwe     = 1'b0;
+        pc_next = pc + 32'd4;       // 默认顺序执行
+
+        case (opcode)
+            //---------------- R 型算术/逻辑 ----------------
+            OP_RTYPE: begin
+                rf_we = 1'b1;
+                case ({funct7, funct3})
+                    {7'b0000000, 3'b000}: wb = rs1_v + rs2_v;                       // add
+                    {7'b0100000, 3'b000}: wb = rs1_v - rs2_v;                       // sub
+                    {7'b0000000, 3'b001}: wb = rs1_v << rs2_v[4:0];                 // sll
+                    {7'b0000000, 3'b010}: wb = ($signed(rs1_v) <  $signed(rs2_v));  // slt
+                    {7'b0000000, 3'b011}: wb = (rs1_v < rs2_v);                     // sltu
+                    {7'b0000000, 3'b100}: wb = rs1_v ^ rs2_v;                       // xor
+                    {7'b0000000, 3'b101}: wb = rs1_v >> rs2_v[4:0];                 // srl
+                    {7'b0100000, 3'b101}: wb = $signed(rs1_v) >>> rs2_v[4:0];       // sra
+                    {7'b0000000, 3'b110}: wb = rs1_v | rs2_v;                       // or
+                    {7'b0000000, 3'b111}: wb = rs1_v & rs2_v;                       // and
+                    default:              wb = 32'b0;
+                endcase
+            end
+
+            //---------------- I 型算术/逻辑 ----------------
+            OP_ITYPE: begin
+                rf_we = 1'b1;
+                case (funct3)
+                    3'b000: wb = rs1_v + imm_i;                                     // addi
+                    3'b010: wb = ($signed(rs1_v) < $signed(imm_i));                 // slti
+                    3'b011: wb = (rs1_v < imm_i);                                   // sltiu
+                    3'b100: wb = rs1_v ^ imm_i;                                     // xori
+                    3'b110: wb = rs1_v | imm_i;                                     // ori
+                    3'b111: wb = rs1_v & imm_i;                                     // andi
+                    3'b001: wb = rs1_v << imm_i[4:0];                               // slli
+                    3'b101: if (funct7[5])                                          // srai
+                                wb = $signed(rs1_v) >>> imm_i[4:0];
+                            else                                                // srli
+                                wb = rs1_v >> imm_i[4:0];
+                    default: wb = 32'b0;
+                endcase
+            end
+
+            //---------------- 取数 ----------------
+            OP_LOAD: begin
+                daddr = rs1_v + imm_i;
+                rf_we = 1'b1;
+                lane  = drdata >> {daddr[1:0], 3'b000};     // 8 * addr[1:0]
+                case (funct3)
+                    3'b000: wb = {{24{lane[7]}},  lane[7:0]};                     // lb
+                    3'b001: wb = {{16{lane[15]}}, lane[15:0]};                    // lh
+                    3'b010: wb = drdata;                                          // lw
+                    3'b100: wb = {24'b0, lane[7:0]};                              // lbu
+                    3'b101: wb = {16'b0, lane[15:0]};                             // lhu
+                    default: wb = 32'b0;
+                endcase
+            end
+
+            //---------------- 存数 ----------------
+            OP_STORE: begin
+                daddr = rs1_v + imm_s;
+                dwe   = 1'b1;
+                case (funct3)
+                    3'b000: begin                                               // sb
+                        dwstrb = 4'b0001 << daddr[1:0];
+                        dwdata = {4{rs2_v[7:0]}};
+                    end
+                    3'b001: begin                                               // sh
+                        dwstrb = daddr[1] ? 4'b1100 : 4'b0011;
+                        dwdata = {2{rs2_v[15:0]}};
+                    end
+                    default: begin                                              // sw
+                        dwstrb = 4'b1111;
+                        dwdata = rs2_v;
+                    end
+                endcase
+            end
+
+            //---------------- 分支 ----------------
+            OP_BRANCH: begin
+                case (funct3)
+                    3'b000: pc_next = (rs1_v == rs2_v) ? pc + imm_b : pc + 4;
+                    3'b001: pc_next = (rs1_v != rs2_v) ? pc + imm_b : pc + 4;
+                    3'b100: pc_next = ($signed(rs1_v) <  $signed(rs2_v)) ? pc + imm_b : pc + 4;
+                    3'b101: pc_next = ($signed(rs1_v) >= $signed(rs2_v)) ? pc + imm_b : pc + 4;
+                    3'b110: pc_next = (rs1_v <  rs2_v) ? pc + imm_b : pc + 4;
+                    3'b111: pc_next = (rs1_v >= rs2_v) ? pc + imm_b : pc + 4;
+                    default: ;
+                endcase
+            end
+
+            //---------------- 跳转 / 高位立即数 ----------------
+            OP_JAL: begin
+                rf_we   = 1'b1;
+                wb      = pc + 32'd4;
+                pc_next = pc + imm_j;
+            end
+            OP_JALR: begin
+                rf_we   = 1'b1;
+                wb      = pc + 32'd4;
+                pc_next = (rs1_v + imm_i) & 32'hFFFF_FFFE;
+            end
+            OP_LUI: begin
+                rf_we = 1'b1;
+                wb    = imm_u;
+            end
+            OP_AUIPC: begin
+                rf_we = 1'b1;
+                wb    = pc + imm_u;
+            end
+
+            default: ;                  // 非法指令 -> NOP
+        endcase
+    end
+
+    //-------------------------------------------------------------------------
+    // 时序: PC 与寄存器堆
+    //-------------------------------------------------------------------------
+    integer k;
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            pc <= 32'b0;
+            for (k = 0; k < 32; k = k + 1)
+                regs[k] <= 32'b0;
+        end else if (!halt) begin
+            pc <= pc_next;
+            if (rf_we && (rd != 5'd0))
+                regs[rd] <= wb;
+        end
+    end
+
+endmodule
+`default_nettype wire
+
+
+===== rtl/mem.v =====
+
+//=============================================================================
+// mem.v - 存储器 + MMIO (哈佛双端口)
+//
+//   0x0000_0000 .. 64KB-1 : 指令/数据共用的 RAM (字节可寻址, 小端)
+//   0x1000_0000           : 写 = 打印一个字符 (模拟 UART TX)
+//   0x1000_0004           : 写 = 程序退出, 低 8 位是退出码
+//
+// 读是组合逻辑, 写在时钟上升沿完成 (支持 sb/sh/sw 的字节使能)
+//=============================================================================
+`default_nettype none
+
+module mem #(
+    parameter integer WORDS = 16384        // 32bit 字数 = 64KB
+)(
+    input  wire        clk,
+    input  wire        halt,        // CPU 已退出, 冻结存储器
+
+    input  wire [31:0] iaddr,
+    output wire [31:0] inst,
+
+    input  wire [31:0] daddr,
+    input  wire [31:0] dwdata,
+    input  wire [3:0]  dwstrb,
+    input  wire        dwe,
+    output wire [31:0] drdata,
+
+    output wire [7:0]  tx_data,
+    output wire        tx_valid,
+    output reg         exited,
+    output reg  [31:0] exit_code
+);
+
+    localparam [31:0] MMIO_TX   = 32'h1000_0000;
+    localparam [31:0] MMIO_EXIT = 32'h1000_0004;
+    localparam [31:0] RAM_LAST  = WORDS * 4;
+
+    reg [31:0] ram [0:WORDS-1];
+
+    wire iok = (iaddr < RAM_LAST);
+    wire dok = (daddr < RAM_LAST);
+
+    assign inst   = iok ? ram[iaddr[31:2]] : 32'h0000_0013;  // 越界 -> NOP
+    assign drdata = dok ? ram[daddr[31:2]] : 32'b0;
+
+    assign tx_data  = dwdata[7:0];
+    assign tx_valid = dwe && !halt && (daddr == MMIO_TX);
+
+    initial begin               // 仿真初值: exited 必须是 0, 否则 halt=x
+        exited    = 1'b0;
+        exit_code = 32'b0;
+    end
+
+    reg [31:0] mask;
+    always @(posedge clk) begin
+        if (dwe && !halt) begin
+            if (daddr == MMIO_EXIT) begin
+                exited    <= 1'b1;
+                exit_code <= dwdata;
+            end else if (dok) begin
+                mask = {{8{dwstrb[3]}}, {8{dwstrb[2]}},
+                        {8{dwstrb[1]}}, {8{dwstrb[0]}}};
+                ram[daddr[31:2]] <= (ram[daddr[31:2]] & ~mask) | (dwdata & mask);
+            end
+        end
+    end
+
+endmodule
+`default_nettype wire
+
+
+===== sim/tb_cpu.v =====
+
+//=============================================================================
+// tb_cpu.v - 极简 testbench
+//
+// 用法: vvp build/sim +hex=build/demo.hex
+//   - 用 $readmemh 把程序装进 mem.ram
+//   - CPU 写 0x1000_0000 时, 把字符打到终端
+//   - CPU 写 0x1000_0004 时结束仿真并打印退出码/周期数
+//=============================================================================
+`timescale 1ns/1ps
+`default_nettype none
+
+module tb;
+
+    localparam integer MAX_CYCLES = 200_000;
+
+    reg clk   = 1'b0;
+    reg rst_n = 1'b0;
+    always #5 clk = ~clk;               // 100MHz
+
+    wire [31:0] iaddr, inst;
+    wire [31:0] daddr, dwdata, drdata;
+    wire [3:0]  dwstrb;
+    wire        dwe;
+    wire [7:0]  tx_data;
+    wire        tx_valid;
+    wire        exited;
+    wire [31:0] exit_code;
+
+    mem #(.WORDS(16384)) u_mem (
+        .clk      (clk),
+        .halt     (exited),
+        .iaddr    (iaddr),
+        .inst     (inst),
+        .daddr    (daddr),
+        .dwdata   (dwdata),
+        .dwstrb   (dwstrb),
+        .dwe      (dwe),
+        .drdata   (drdata),
+        .tx_data  (tx_data),
+        .tx_valid (tx_valid),
+        .exited   (exited),
+        .exit_code(exit_code)
+    );
+
+    rv32i_cpu u_cpu (
+        .clk   (clk),
+        .rst_n (rst_n),
+        .halt  (exited),
+        .iaddr (iaddr),
+        .inst  (inst),
+        .daddr (daddr),
+        .dwdata(dwdata),
+        .dwstrb(dwstrb),
+        .dwe   (dwe),
+        .drdata(drdata)
+    );
+
+    // MMIO 打印: CPU 写 0x1000_0000 就把字符输出到终端
+    always @(posedge clk)
+        if (rst_n && tx_valid)
+            $write("%c", tx_data);
+
+    reg [8*256-1:0] hexfile;
+    integer cycles;
+    integer fd, i;
+    reg [31:0] w;
+
+    initial begin
+        cycles = 0;
+        if (!$value$plusargs("hex=%s", hexfile)) begin
+            $display("用法: vvp sim +hex=<程序 hex 文件>");
+            $finish;
+        end
+
+        // 手工读 hex: 每行一个 32bit word (避免 $readmemh 的 "not enough words" 警告)
+        fd = $fopen(hexfile, "r");
+        if (fd == 0) begin
+            $display("打不开 hex 文件: %0s", hexfile);
+            $finish;
+        end
+        i = 0;
+        while ($fscanf(fd, "%h", w) == 1) begin
+            u_mem.ram[i] = w;
+            i = i + 1;
+        end
+        $fclose(fd);
+        $display("[load] %0d 个 word", i);
+
+        repeat (3) @(posedge clk);
+        rst_n = 1'b1;
+
+        wait (exited);
+        @(posedge clk);
+        $display("\n[exit] code=%0d, cycles=%0d", exit_code, cycles);
+        $finish;
+    end
+
+    always @(posedge clk) begin
+        if (rst_n) begin
+            cycles = cycles + 1;
+            if (cycles > MAX_CYCLES) begin
+                $display("\n[timeout] 超过 %0d 拍, PC=%08x", MAX_CYCLES, iaddr);
+                $finish;
+            end
+        end
+    end
+
+endmodule
+`default_nettype wire
+
+
+===== sim/trace_tb.v =====
+
+//=============================================================================
+// trace_tb.v - 调试用 testbench: 逐拍打印 PC / 指令 / 访存信号
+//
+// 用法: vvp build/trace +hex=build/demo.hex +max=60
+//=============================================================================
+`timescale 1ns/1ps
+`default_nettype none
+
+module trace_tb;
+
+    reg clk   = 1'b0;
+    reg rst_n = 1'b0;
+    always #5 clk = ~clk;
+
+    wire [31:0] iaddr, inst;
+    wire [31:0] daddr, dwdata, drdata;
+    wire [3:0]  dwstrb;
+    wire        dwe;
+    wire [7:0]  tx_data;
+    wire        tx_valid;
+    wire        exited;
+    wire [31:0] exit_code;
+
+    mem #(.WORDS(16384)) u_mem (
+        .clk(clk), .halt(exited),
+        .iaddr(iaddr), .inst(inst),
+        .daddr(daddr), .dwdata(dwdata), .dwstrb(dwstrb), .dwe(dwe),
+        .drdata(drdata), .tx_data(tx_data), .tx_valid(tx_valid),
+        .exited(exited), .exit_code(exit_code)
+    );
+
+    rv32i_cpu u_cpu (
+        .clk(clk), .rst_n(rst_n), .halt(exited),
+        .iaddr(iaddr), .inst(inst),
+        .daddr(daddr), .dwdata(dwdata), .dwstrb(dwstrb), .dwe(dwe),
+        .drdata(drdata)
+    );
+
+    reg [8*256-1:0] hexfile;
+    integer max_cycles, n, fd, i;
+    reg [31:0] w;
+
+    initial begin
+        n = 0;
+        max_cycles = 40;
+        if (!$value$plusargs("hex=%s", hexfile)) begin
+            $display("用法: vvp trace +hex=<hex> [+max=N]");
+            $finish;
+        end
+        if (!$value$plusargs("max=%d", max_cycles)) max_cycles = 40;
+
+        fd = $fopen(hexfile, "r");
+        i = 0;
+        while ($fscanf(fd, "%h", w) == 1) begin
+            u_mem.ram[i] = w;
+            i = i + 1;
+        end
+        $fclose(fd);
+
+        repeat (3) @(posedge clk);
+        rst_n = 1'b1;
+    end
+
+    always @(posedge clk) begin
+        if (rst_n) begin
+            $display("pc=%08x inst=%08x | dwe=%b daddr=%08x dw=%08x strb=%b dr=%08x | x10=%08x x11=%08x",
+                     iaddr, inst, dwe, daddr, dwdata, dwstrb, drdata,
+                     u_cpu.regs[10], u_cpu.regs[11]);
+            n = n + 1;
+            if (n >= max_cycles) $finish;
+        end
+    end
+
+endmodule
+`default_nettype wire
+
+
+===== tools/asm.py =====
+
+#!/usr/bin/env python3
+"""asm.py - 极简 RV32I 汇编器 (够跑 MVP demo, 无第三方依赖)
+
+用法:
+    python3 tools/asm.py sw/demo.S -o build/demo.hex
+
+支持的指令 (与 rtl/rv32i_cpu.v 一致):
+    LUI AUIPC JAL JALR
+    BEQ BNE BLT BGE BLTU BGEU
+    LB LH LW LBU LHU / SB SH SW
+    ADDI SLTI SLTIU XORI ORI ANDI SLLI SRLI SRAI
+    ADD SUB SLL SLT SLTU XOR SRL SRA OR AND
+
+伪指令: li la mv nop j jr ret call beqz bnez
+指示符: .text .data .word .byte .string/.asciz .align
+表达式: 数字(0x..) / 标签 / "." 当前指令地址, 支持 +/- 与 %hi() %lo()
+
+输出: $readmemh 可读的 32bit 小端 hex, 每行一个 word
+"""
+import argparse
+import re
+import sys
+
+# ---------------------------------------------------------------------------
+# 指令编码表
+# ---------------------------------------------------------------------------
+REGS = {
+    'zero': 0, 'ra': 1, 'sp': 2, 'gp': 3, 'tp': 4,
+    't0': 5, 't1': 6, 't2': 7,
+    's0': 8, 'fp': 8, 's1': 9,
+    'a0': 10, 'a1': 11, 'a2': 12, 'a3': 13, 'a4': 14, 'a5': 15,
+    'a6': 16, 'a7': 17,
+    's2': 18, 's3': 19, 's4': 20, 's5': 21, 's6': 22, 's7': 23,
+    's8': 24, 's9': 25, 's10': 26, 's11': 27,
+    't3': 28, 't4': 29, 't5': 30, 't6': 31,
+}
+REGS.update({'x%d' % i: i for i in range(32)})
+
+R_TYPE = {  # mnem: (funct3, funct7)
+    'add': (0b000, 0b0000000), 'sub': (0b000, 0b0100000),
+    'sll': (0b001, 0b0000000), 'slt': (0b010, 0b0000000),
+    'sltu': (0b011, 0b0000000), 'xor': (0b100, 0b0000000),
+    'srl': (0b101, 0b0000000), 'sra': (0b101, 0b0100000),
+    'or': (0b110, 0b0000000), 'and': (0b111, 0b0000000),
+}
+I_TYPE = {  # mnem: funct3
+    'addi': 0b000, 'slti': 0b010, 'sltiu': 0b011, 'xori': 0b100,
+    'ori': 0b110, 'andi': 0b111, 'slli': 0b001, 'srli': 0b101, 'srai': 0b101,
+}
+LOADS = {'lb': 0b000, 'lh': 0b001, 'lw': 0b010, 'lbu': 0b100, 'lhu': 0b101}
+STORES = {'sb': 0b000, 'sh': 0b001, 'sw': 0b010}
+BRANCHES = {'beq': 0b000, 'bne': 0b001, 'blt': 0b100,
+            'bge': 0b101, 'bltu': 0b110, 'bgeu': 0b111}
+
+OP_RTYPE, OP_ITYPE = 0b0110011, 0b0010011
+OP_LOAD, OP_STORE = 0b0000011, 0b0100011
+OP_BRANCH, OP_LUI, OP_AUIPC = 0b1100011, 0b0110111, 0b0010111
+OP_JAL, OP_JALR = 0b1101111, 0b1100111
+
+
+# ---------------------------------------------------------------------------
+# 工具函数
+# ---------------------------------------------------------------------------
+def reg(name):
+    name = name.strip()
+    if name not in REGS:
+        raise ValueError('未知寄存器: %r' % name)
+    return REGS[name]
+
+
+def try_int(text):
+    """能当整数解析就返回整数, 否则返回 None (说明是符号/表达式)。"""
+    text = text.strip()
+    try:
+        return int(text, 0)
+    except ValueError:
+        return None
+
+
+def val_of(token, labels, addr):
+    if token == '.':
+        return addr
+    if re.fullmatch(r'\d[\w]*', token) or re.fullmatch(r'0[xX][0-9a-fA-F]+', token):
+        return int(token, 0)
+    if token in labels:
+        return labels[token]
+    raise ValueError('未知符号: %r' % token)
+
+
+def eval_plain(expr, labels, addr):
+    """计算 "符号 +/- 数字 ..." 这类表达式。"""
+    expr = expr.replace(' ', '')
+    total, i, sign = 0, 0, 1
+    while i < len(expr):
+        c = expr[i]
+        if c in '+-':
+            sign = 1 if c == '+' else -1
+            i += 1
+            continue
+        j = i
+        while j < len(expr) and (expr[j].isalnum() or expr[j] in '_$.'):
+            j += 1
+        if j == i:
+            raise ValueError('表达式非法: %r' % expr)
+        total += sign * val_of(expr[i:j], labels, addr)
+        sign = 1
+        i = j
+    return total
+
+
+def eval_expr(text, labels, addr):
+    text = text.strip()
+    m = re.fullmatch(r'%(hi|lo)\s*\((.*)\)', text)
+    if m:
+        v = eval_expr(m.group(2), labels, addr)
+        hi_val = ((v + 0x800) >> 12) << 12     # 进位修正后的高 20 位 (拼上 12 个 0)
+        if m.group(1) == 'hi':
+            return (hi_val >> 12) & 0xFFFFF    # 20bit 立即数, 供 lui/auipc 使用
+        return v - hi_val                      # 落在 [-2048, 2047], 交给 12bit 符号扩展
+    return eval_plain(text, labels, addr)
+
+
+def split_mem(op):
+    # "8(sp)" -> ("8", "sp"); 裸符号 -> (符号, "x0")
+    m = re.fullmatch(r'(.*)\(\s*([\w.]+)\s*\)', op.strip())
+    if m:
+        return m.group(1).strip() or '0', m.group(2)
+    return op.strip(), 'x0'
+
+
+def split_ops(text):
+    return [x.strip() for x in text.split(',') if x.strip()]
+
+
+UNESCAPE = {'n': b'\n', 't': b'\t', 'r': b'\r', '0': b'\0',
+            '\\': b'\\', '"': b'"', "'": b"'"}
+
+
+def unescape(text):
+    out, i = bytearray(), 0
+    while i < len(text):
+        if text[i] == '\\' and i + 1 < len(text):
+            out += UNESCAPE.get(text[i + 1], text[i + 1].encode())
+            i += 2
+        else:
+            out += text[i].encode()
+            i += 1
+    return bytes(out)
+
+
+# ---------------------------------------------------------------------------
+# 第一遍: 拆行 -> item 列表 (含伪指令展开)
+# ---------------------------------------------------------------------------
+def parse(source):
+    items = []
+    for raw in source.splitlines():
+        line = re.sub(r'(#|//).*$', '', raw).strip()
+        if not line:
+            continue
+
+        m = re.match(r'^([A-Za-z_.$][\w.$]*)\s*:\s*(.*)$', line)
+        if m:
+            items.append(('label', m.group(1)))
+            line = m.group(2).strip()
+            if not line:
+                continue
+
+        parts = line.split(None, 1)
+        head = parts[0].lower()
+        rest = parts[1].strip() if len(parts) > 1 else ''
+
+        if head.startswith('.'):
+            if head in ('.text', '.data', '.section', '.globl', '.global'):
+                continue
+            if head in ('.string', '.asciz', '.ascii'):
+                s = rest
+                if s.startswith('"') and s.endswith('"'):
+                    s = s[1:-1]
+                data = unescape(s)
+                if head != '.ascii':
+                    data += b'\0'
+                items.append(('bytes', data))
+            elif head == '.byte':
+                items.append(('byte_exprs', split_ops(rest)))
+            elif head == '.word':
+                items.append(('word_exprs', split_ops(rest)))
+            elif head == '.align':
+                items.append(('align', int(rest, 0)))
+            else:
+                raise ValueError('不支持的指示符: %s' % head)
+        else:
+            items.append(('insn', head, split_ops(rest)))
+    return items
+
+
+def expand(items):
+    """把伪指令展开成真实指令 (一条伪指令可能变成 1~2 条指令)."""
+    out = []
+    for it in items:
+        if it[0] != 'insn':
+            out.append(it)
+            continue
+        mnem, ops = it[1], it[2]
+
+        if mnem == 'nop':
+            out.append(('insn', 'addi', ['x0', 'x0', '0']))
+        elif mnem == 'mv':
+            out.append(('insn', 'addi', [ops[0], ops[1], '0']))
+        elif mnem == 'li':
+            rd, s = ops
+            v = try_int(s)
+            if v is not None and -2048 <= v <= 2047:
+                out.append(('insn', 'addi', [rd, 'x0', s]))
+            else:
+                out.append(('insn', 'lui', [rd, '%hi(' + s + ')']))
+                out.append(('insn', 'addi', [rd, rd, '%lo(' + s + ')']))
+        elif mnem == 'la':
+            rd, s = ops
+            out.append(('insn', 'auipc', [rd, '%hi(' + s + '-.)']))
+            out.append(('insn', 'addi', [rd, rd, '%lo(' + s + '-.+4)']))
+        elif mnem == 'j':
+            out.append(('insn', 'jal', ['x0', ops[0]]))
+        elif mnem == 'jr':
+            out.append(('insn', 'jalr', ['x0', ops[0], '0']))
+        elif mnem == 'ret':
+            out.append(('insn', 'jalr', ['x0', 'ra', '0']))
+        elif mnem == 'call':
+            out.append(('insn', 'jal', ['ra', ops[0]]))
+        elif mnem in ('beqz', 'bnez'):
+            out.append(('insn', 'beq' if mnem == 'beqz' else 'bne',
+                        [ops[0], 'x0', ops[1]]))
+        else:
+            out.append(it)
+    return out
+
+
+def item_size(it):
+    if it[0] == 'insn':
+        return 4
+    if it[0] == 'word_exprs':
+        return 4 * len(it[1])
+    if it[0] == 'bytes':
+        return len(it[1])
+    if it[0] == 'byte_exprs':
+        return len(it[1])
+    return 0        # label
+
+
+
+# ---------------------------------------------------------------------------
+# 指令编码
+# ---------------------------------------------------------------------------
+def enc_r(f7, rs2, rs1, f3, rd, op):
+    return (f7 << 25) | (rs2 << 20) | (rs1 << 15) | (f3 << 12) | (rd << 7) | op
+
+
+def enc_i(imm, rs1, f3, rd, op):
+    return (((imm & 0xFFF) << 20) | (rs1 << 15) | (f3 << 12)
+            | (rd << 7) | op)
+
+
+def enc_s(imm, rs2, rs1, f3, op):
+    imm &= 0xFFF
+    return (((imm >> 5) << 25) | (rs2 << 20) | (rs1 << 15) | (f3 << 12)
+            | ((imm & 0x1F) << 7) | op)
+
+
+def enc_b(imm, rs2, rs1, f3, op):
+    imm &= 0x1FFF
+    return (((imm >> 12) & 1) << 31 | ((imm >> 5) & 0x3F) << 25
+            | rs2 << 20 | rs1 << 15 | f3 << 12
+            | ((imm >> 1) & 0xF) << 8 | ((imm >> 11) & 1) << 7 | op)
+
+
+def enc_u(imm, rd, op):
+    return (imm & 0xFFFFF000) | (rd << 7) | op
+
+
+def enc_j(imm, rd, op):
+    imm &= 0x1FFFFF
+    return (((imm >> 20) & 1) << 31 | ((imm >> 1) & 0x3FF) << 21
+            | ((imm >> 11) & 1) << 20 | ((imm >> 12) & 0xFF) << 12
+            | rd << 7 | op)
+
+
+def encode(mnem, ops, addr, labels):
+    if mnem in R_TYPE:
+        f3, f7 = R_TYPE[mnem]
+        rd, rs1, rs2 = (reg(o) for o in ops)
+        return enc_r(f7, rs2, rs1, f3, rd, OP_RTYPE)
+
+    if mnem in I_TYPE:
+        rd, rs1 = reg(ops[0]), reg(ops[1])
+        v = eval_expr(ops[2], labels, addr)
+        f3 = I_TYPE[mnem]
+        if mnem in ('slli', 'srli', 'srai'):
+            f7 = 0b0100000 if mnem == 'srai' else 0
+            return enc_r(f7, v & 0x1F, rs1, f3, rd, OP_ITYPE)
+        return enc_i(v, rs1, f3, rd, OP_ITYPE)
+
+    if mnem in LOADS:
+        rd = reg(ops[0])
+        off, base = split_mem(ops[1])
+        v = eval_expr(off, labels, addr)
+        return enc_i(v, reg(base), LOADS[mnem], rd, OP_LOAD)
+
+    if mnem in STORES:
+        rs2 = reg(ops[0])
+        off, base = split_mem(ops[1])
+        v = eval_expr(off, labels, addr)
+        return enc_s(v, rs2, reg(base), STORES[mnem], OP_STORE)
+
+    if mnem in BRANCHES:
+        rs1, rs2 = reg(ops[0]), reg(ops[1])
+        off = eval_expr(ops[2], labels, addr) - addr
+        return enc_b(off, rs2, rs1, BRANCHES[mnem], OP_BRANCH)
+
+    if mnem == 'jal':
+        off = eval_expr(ops[1], labels, addr) - addr
+        return enc_j(off, reg(ops[0]), OP_JAL)
+
+    if mnem == 'jalr':
+        rd = reg(ops[0])
+        v = eval_expr(ops[2], labels, addr) if len(ops) > 2 else 0
+        return enc_i(v, reg(ops[1]), 0b000, rd, OP_JALR)
+
+    if mnem == 'lui':
+        v = eval_expr(ops[1], labels, addr) & 0xFFFFF      # lui 的操作数是 20bit 立即数
+        return enc_u(v << 12, reg(ops[0]), OP_LUI)
+
+    if mnem == 'auipc':
+        v = eval_expr(ops[1], labels, addr) & 0xFFFFF      # auipc 同理
+        return enc_u(v << 12, reg(ops[0]), OP_AUIPC)
+
+    raise ValueError('不支持的指令: %s' % mnem)
+
+
+# ---------------------------------------------------------------------------
+# 第二遍: 计算标签地址 + 生成机器码
+# ---------------------------------------------------------------------------
+def assemble(source):
+    items = expand(parse(source))
+
+    labels, addr = {}, 0
+    for it in items:
+        if it[0] == 'label':
+            labels[it[1]] = addr
+        elif it[0] == 'align':
+            n = 1 << it[1]
+            addr = (addr + n - 1) & ~(n - 1)
+        else:
+            addr += item_size(it)
+
+    out, addr = bytearray(), 0
+    for it in items:
+        if it[0] == 'label':
+            continue
+        if it[0] == 'align':
+            n = 1 << it[1]
+            while addr % n:
+                out.append(0)
+                addr += 1
+        elif it[0] == 'insn':
+            w = encode(it[1], it[2], addr, labels)
+            out += w.to_bytes(4, 'little')
+            addr += 4
+        elif it[0] == 'bytes':
+            out += it[1]
+            addr += len(it[1])
+        elif it[0] == 'byte_exprs':
+            for e in it[1]:
+                out.append(eval_expr(e, labels, addr) & 0xFF)
+                addr += 1
+        elif it[0] == 'word_exprs':
+            for e in it[1]:
+                w = eval_expr(e, labels, addr) & 0xFFFFFFFF
+                out += w.to_bytes(4, 'little')
+                addr += 4
+
+    while len(out) % 4:                 # 补齐到整字
+        out.append(0)
+
+    return out
+
+
+def to_hex(data):
+    return '\n'.join('%08x' % int.from_bytes(data[i:i + 4], 'little')
+                     for i in range(0, len(data), 4)) + '\n'
+
+
+def main():
+    ap = argparse.ArgumentParser(description='极简 RV32I 汇编器')
+    ap.add_argument('src', help='汇编源文件 (.S)')
+    ap.add_argument('-o', '--out', help='输出 hex 文件 (默认 stdout)')
+    args = ap.parse_args()
+
+    with open(args.src, 'r', encoding='utf-8') as f:
+        text = f.read()
+
+    try:
+        data = assemble(text)
+    except ValueError as e:
+        sys.exit('%s: %s' % (args.src, e))
+
+    hex_text = to_hex(data)
+    if args.out:
+        with open(args.out, 'w', encoding='utf-8') as f:
+            f.write(hex_text)
+        print('%s: %d 字节 -> %s' % (args.src, len(data), args.out))
+    else:
+        sys.stdout.write(hex_text)
+
+
+if __name__ == '__main__':
+    main()
+
+
+
+===== sw/demo.S =====
+
+#=============================================================================
+# demo.S - MVP 测试程序
+#   1) 通过 MMIO(0x1000_0000) 打印字符串 "Hello, RISC-V!"
+#   2) 做一次算术自检: sum(1..10) 必须等于 55
+#   3) 通过 MMIO(0x1000_0004) 退出, 退出码 0 = 成功
+#=============================================================================
+        .text
+_start:
+        li   s0, 0x10000000         # s0 = MMIO 基址: +0 打印字符, +4 退出
+
+        #---------------- 1) Hello World ----------------
+        la   a1, msg1               # a1 = 字符串地址 (auipc + addi)
+print1:
+        lbu  a0, 0(a1)              # 取一个字符
+        beqz a0, arith              # 遇到 '\0' -> 进入算术自检
+        sb   a0, 0(s0)              # 写到 MMIO -> 终端打印
+        addi a1, a1, 1
+        j    print1
+
+        #---------------- 2) 算术自检 ----------------
+arith:
+        li   t0, 0                  # t0 = i
+        li   t1, 0                  # t1 = sum
+        li   t2, 10
+loop:
+        addi t0, t0, 1
+        add  t1, t1, t0
+        blt  t0, t2, loop
+        li   t3, 55                 # 期望值
+        sub  t4, t1, t3             # t4 == 0 -> 通过
+
+        bnez t4, fail
+        la   a1, msg_ok
+        j    print2
+fail:
+        la   a1, msg_bad
+print2:
+        lbu  a0, 0(a1)
+        beqz a0, done
+        sb   a0, 0(s0)
+        addi a1, a1, 1
+        j    print2
+
+        #---------------- 3) 退出 ----------------
+done:
+        sw   t4, 4(s0)              # 写 MMIO+4 -> 退出, 退出码 = t4
+        j    done                   # 不会执行到
+
+        .align 2
+msg1:    .string "Hello, RISC-V!\n"
+msg_ok:  .string "sum(1..10) = 55  OK\n"
+msg_bad: .string "sum(1..10) != 55  FAILED\n"
+
+
+===== sw/test.S =====
+
+#=============================================================================
+# test.S - 指令覆盖自测
+#   每条指令算出一个值, 和期望值比较; 不相等就让 t5 (失败计数) 加 1
+#   最后打印 "fail=0x........", 并以 t5 作为退出码 (0 = 全部通过)
+#=============================================================================
+        .text
+_start:
+        li   s0, 0x10000000         # MMIO 基址
+        li   t5, 0                  # t5 = 失败计数
+        li   s1, 0                  # s1 = 测试序号
+
+        #---------------- 立即数类算术/逻辑 ----------------
+        li   a0, 100
+        addi a0, a0, -1             # 99
+        li   a1, 99
+        call check
+
+        li   a0, 3
+        slli a0, a0, 4              # 48
+        li   a1, 48
+        call check
+
+        li   a0, 0x80
+        srli a0, a0, 3              # 0x10
+        li   a1, 0x10
+        call check
+
+        li   a0, -16
+        srai a0, a0, 2              # -4
+        li   a1, -4
+        call check
+
+        li   a0, 5
+        slti a0, a0, 7              # 1
+        li   a1, 1
+        call check
+
+        li   a0, -5
+        slti a0, a0, 0              # 1 (有符号)
+        li   a1, 1
+        call check
+
+        li   a0, -5
+        sltiu a0, a0, 0             # 0 (无符号: 0xFFFFFFFB < 0 为假)
+        li   a1, 0
+        call check
+
+        li   a0, 0x0F0F
+        xori a0, a0, 0x00FF         # 0x0FF0
+        li   a1, 0x0FF0
+        call check
+
+        li   a0, 0x10
+        ori  a0, a0, 0x01           # 0x11
+        li   a1, 0x11
+        call check
+
+        li   a0, 0xFF
+        andi a0, a0, 0x0F           # 0x0F
+        li   a1, 0x0F
+        call check
+
+        #---------------- 寄存器类算术/逻辑 ----------------
+        li   a0, 0x7FFFFFFF
+        li   a2, 1
+        add  a0, a0, a2             # 0x80000000 (溢出回绕)
+        li   a1, 0x80000000
+        call check
+
+        li   a0, 5
+        li   a2, 8
+        sub  a0, a0, a2             # -3
+        li   a1, -3
+        call check
+
+        li   a0, 1
+        li   a2, 8
+        sll  a0, a0, a2             # 0x100
+        li   a1, 0x100
+        call check
+
+        li   a0, 0x80000000
+        li   a2, 4
+        srl  a0, a0, a2             # 0x08000000 (逻辑右移)
+        li   a1, 0x08000000
+        call check
+
+        li   a0, 0x80000000
+        li   a2, 4
+        sra  a0, a0, a2             # 0xF8000000 (算术右移)
+        li   a1, 0xF8000000
+        call check
+
+        li   a0, -1
+        li   a2, 1
+        slt  a0, a0, a2             # 1 (有符号)
+        li   a1, 1
+        call check
+
+        li   a0, -1
+        li   a2, 1
+        sltu a0, a0, a2             # 0 (无符号)
+        li   a1, 0
+        call check
+
+        li   a0, 0xAA
+        li   a2, 0x55
+        xor  a0, a0, a2             # 0xFF
+        li   a1, 0xFF
+        call check
+
+        li   a0, 0xAA
+        li   a2, 0x55
+        or   a0, a0, a2             # 0xFF
+        li   a1, 0xFF
+        call check
+
+        li   a0, 0xAA
+        li   a2, 0x55
+        and  a0, a0, a2             # 0
+        li   a1, 0
+        call check
+
+        #---------------- LUI / 大立即数 (lui + addi 负数补偿) ----------------
+        lui  a0, 0x12345            # 0x12345000
+        li   a1, 0x12345000
+        call check
+
+        li   a0, 0xDEADBEEF
+        li   a1, 0xDEADBEEF
+        call check
+
+        #---------------- 分支 ----------------
+        li   t6, 0
+        li   t0, 1
+        li   t1, 2
+        blt  t0, t1, br1
+        addi t6, t6, 1
+br1:    bge  t1, t0, br2
+        addi t6, t6, 1
+br2:    bltu t0, t1, br3
+        addi t6, t6, 1
+br3:    bgeu t1, t0, br4
+        addi t6, t6, 1
+br4:    bne  t0, t1, br5
+        addi t6, t6, 1
+br5:    beq  t0, t0, br6
+        addi t6, t6, 1
+br6:    mv   a0, t6
+        li   a1, 0
+        call check
+
+        #---------------- 访存: sw/lw/sb/sh/lb/lbu/lh/lhu ----------------
+        la   t4, buf
+        li   t0, 0x8899AABB
+        sw   t0, 0(t4)
+        lw   a0, 0(t4)
+        li   a1, 0x8899AABB
+        call check
+
+        lbu  a0, 0(t4)              # 0xBB
+        li   a1, 0xBB
+        call check
+
+        lb   a0, 0(t4)              # 符号扩展 -> -69
+        li   a1, -69
+        call check
+
+        lbu  a0, 1(t4)              # 0xAA
+        li   a1, 0xAA
+        call check
+
+        lhu  a0, 0(t4)              # 0xAABB
+        li   a1, 0xAABB
+        call check
+
+        lh   a0, 0(t4)              # 符号扩展 -> -21829
+        li   a1, -21829
+        call check
+
+        li   t0, 0x55
+        sb   t0, 1(t4)
+        lw   a0, 0(t4)              # 0x889955BB
+        li   a1, 0x889955BB
+        call check
+
+        li   t0, 0x1234
+        sh   t0, 2(t4)
+        lhu  a0, 2(t4)              # 0x1234
+        li   a1, 0x1234
+        call check
+
+        lw   a0, 0(t4)              # 0x123455BB
+        li   a1, 0x123455BB
+        call check
+
+        #---------------- 打印结果并退出 ----------------
+        la   a1, msg_prefix
+        call puts
+        mv   a0, t5
+        call print_hex
+        la   a1, msg_nl
+        call puts
+
+        sw   t5, 4(s0)              # 退出码 = 失败数
+done:   j    done
+
+#-----------------------------------------------------------------------------
+# 子程序 (同时覆盖 jal / jalr / ret)
+#-----------------------------------------------------------------------------
+# check: a0 == a1 ? 不相等则 t5++, 并打印 "T<idx> got=<a0> exp=<a1>"
+check:
+        addi s1, s1, 1
+        beq  a0, a1, check_ret
+        addi t5, t5, 1
+        mv   s2, a0
+        mv   s3, a1
+        la   a1, msg_t
+        call puts
+        mv   a0, s1
+        call print_hex
+        la   a1, msg_got
+        call puts
+        mv   a0, s2
+        call print_hex
+        la   a1, msg_exp
+        call puts
+        mv   a0, s3
+        call print_hex
+        la   a1, msg_nl
+        call puts
+check_ret:
+        ret
+
+# puts: 从 a1 指向的 C 字符串打印到 MMIO
+puts:
+        li   t1, 0x10000000
+puts_loop:
+        lbu  t2, 0(a1)
+        beqz t2, puts_ret
+        sb   t2, 0(t1)
+        addi a1, a1, 1
+        j    puts_loop
+puts_ret:
+        ret
+
+# print_hex: 以 8 位十六进制打印 a0
+print_hex:
+        li   t0, 8
+        li   t1, 0x10000000
+ph_loop:
+        srli t2, a0, 28
+        li   t3, 10
+        blt  t2, t3, ph_digit
+        addi t2, t2, 87             # 'a' - 10
+        j    ph_out
+ph_digit:
+        addi t2, t2, 48             # '0'
+ph_out:
+        sb   t2, 0(t1)
+        slli a0, a0, 4
+        addi t0, t0, -1
+        bnez t0, ph_loop
+        ret
+
+        .align 2
+buf:        .word 0
+msg_t:      .string "T"
+msg_got:    .string " got=0x"
+msg_exp:    .string " exp=0x"
+msg_prefix: .string "fail=0x"
+msg_nl:     .string "\n"
+
+
+===== Makefile =====
+
+#------------------------------------------------------------------------------
+# riscv-mvp Makefile
+#   make        编译 + 运行 Hello demo
+#   make test   运行指令覆盖自测 (fail=0 即全部通过)
+#   make trace  逐拍打印 PC/指令/访存 (默认 40 拍, 可 TRACE_MAX=N)
+#   make hex    只汇编程序
+#   make clean  清理
+#------------------------------------------------------------------------------
+IVERILOG ?= iverilog
+VVP      ?= vvp
+PYTHON   ?= python3
+
+BUILD     := build
+PROG      ?= sw/demo.S
+TEST      ?= sw/test.S
+TRACE_MAX ?= 40
+HEX       := $(BUILD)/$(basename $(notdir $(PROG))).hex
+TEST_HEX  := $(BUILD)/test.hex
+
+.PHONY: all run test trace hex sim clean
+
+all: run
+
+$(BUILD):
+	@mkdir -p $(BUILD)
+
+sim: $(BUILD)/sim
+$(BUILD)/sim: rtl/rv32i_cpu.v rtl/mem.v sim/tb_cpu.v | $(BUILD)
+	$(IVERILOG) -g2005 -o $@ rtl/rv32i_cpu.v rtl/mem.v sim/tb_cpu.v
+
+$(BUILD)/trace: rtl/rv32i_cpu.v rtl/mem.v sim/trace_tb.v | $(BUILD)
+	$(IVERILOG) -g2005 -o $@ rtl/rv32i_cpu.v rtl/mem.v sim/trace_tb.v
+
+hex: $(HEX)
+$(HEX): $(PROG) tools/asm.py | $(BUILD)
+	$(PYTHON) tools/asm.py $(PROG) -o $@
+
+$(TEST_HEX): $(TEST) tools/asm.py | $(BUILD)
+	$(PYTHON) tools/asm.py $(TEST) -o $@
+
+run: $(BUILD)/sim $(HEX)
+	$(VVP) $(BUILD)/sim +hex=$(HEX)
+
+test: $(BUILD)/sim $(TEST_HEX)
+	$(VVP) $(BUILD)/sim +hex=$(TEST_HEX)
+
+trace: $(BUILD)/trace $(HEX)
+	$(VVP) $(BUILD)/trace +hex=$(HEX) +max=$(TRACE_MAX)
+
+clean:
+	rm -rf $(BUILD)
+
+
+===== README.md =====
+
+# RISC-V CPU MVP（单周期 RV32I 子集）
+
+一个用 Verilog 写的**最小可跑 RISC-V CPU**：单周期、哈佛结构、RV32I 基础整数指令子集，
+配一个自写的极简汇编器和一个逐拍打印的 testbench，**不依赖任何 RISC-V 交叉工具链**，
+在 macOS 上只要 `iverilog + python3` 就能一次跑通。
+
+实际运行结果：
+
+```
+$ make
+[load] 46 个 word
+Hello, RISC-V!
+sum(1..10) = 55  OK
+
+[exit] code=0, cycles=222
+
+$ make test
+[load] 236 个 word
+fail=0x00000000
+
+[exit] code=0, cycles=388
+```
+
+`make run` 是 Hello World + 一次算术自检；`make test` 是 32 项指令级自测，`fail=0x00000000` 表示全过。
+
+---
+
+## 1. 环境要求
+
+| 依赖 | 作用 | 你机器上的状态 |
+|---|---|---|
+| `iverilog` / `vvp` | 仿真（必需） | ✅ 已装 `/opt/homebrew/bin/iverilog` (v13.0) |
+| `python3` | 跑自写汇编器（必需） | ✅ 系统自带 |
+| `gtkwave` | 看波形（可选） | ❌ 未装，用 `make trace` 代替 |
+| `verilator` | 更快的仿真/lint（可选） | ❌ 未装 |
+| `yosys` | 综合（可选） | ❌ 未装 |
+| `riscv32-unknown-elf-gcc` / `riscv64-elf-gcc` | 编译 C/标准汇编（**本项目不需要**） | ❌ 未装，且 Apple clang 也没有 RISC-V 后端 |
+
+所以：**开箱即跑，不用装任何东西**。想跑 C 代码再补工具链：
+
+```bash
+brew install riscv64-elf-gcc          # 想编译 C 时需要
+brew install --cask gtkwave           # 想看波形时（还需要 tb 里加 $dumpfile/$dumpvars）
+```
+
+---
+
+## 2. 目录结构
+
+```
+riscv-mvp/
+├── rtl/
+│   ├── rv32i_cpu.v      # CPU 本体（约 210 行，单周期）
+│   └── mem.v            # 64KB 双端口 RAM + MMIO（打印/退出）
+├── sim/
+│   ├── tb_cpu.v         # 主 testbench：装程序、字符输出、超时保护、退出码
+│   └── trace_tb.v       # 调试 testbench：逐拍打印 PC/指令/访存
+├── tools/
+│   └── asm.py           # 极简 RV32I 汇编器（两遍扫描 + 伪指令展开）
+├── sw/
+│   ├── demo.S           # Hello World + sum(1..10)==55 自检
+│   └── test.S           # 32 项指令覆盖自测
+├── build/               # 过程产物：hex、仿真可执行、运行日志（可 make clean 重建）
+├── Makefile
+└── README.md
+```
+
+---
+
+## 3. 快速开始
+
+```bash
+make                      # = make run：汇编 demo.S + 仿真，打印 Hello
+make test                 # 跑 32 项指令自测
+make trace TRACE_MAX=20   # 逐拍打印 PC/指令/访存，前 20 拍
+make hex PROG=sw/test.S   # 只汇编出 hex
+make clean                # 删掉 build/
+```
+
+`build/` 里的过程文件：
+
+| 文件 | 内容 |
+|---|---|
+| `build/demo.hex` / `build/test.hex` | 汇编器输出的机器码（每行一个 32bit word） |
+| `build/sim` | iverilog 编出的仿真可执行 |
+| `build/trace` | 逐拍调试用仿真可执行 |
+| `build/*.log` | `make run` / `make test` / `make trace` 的真实输出 |
+
+---
+
+## 4. 代码简介
+
+### 4.1 `rtl/rv32i_cpu.v` —— CPU 本体
+
+单周期：取指 → 译码 → 执行 → 访存 → 写回**全部在一拍内完成**，时钟上升沿只做两件事：
+更新 PC、写寄存器堆。
+
+内部结构非常直白：
+
+1. **译码**（纯 `wire`）：把 `inst` 拆成 `opcode/rd/funct3/rs1/rs2/funct7`，
+   用移位拼接生成 I/S/B/U/J 五种立即数，用组合逻辑读出 `rs1_v/rs2_v`。
+2. **一个 `always @*` 大 `case(opcode)`**：算出 `wb`（写回值）、`rf_we`、`daddr`、
+   `dwdata`、`dwstrb`、`dwe`、`pc_next`。开头先给所有输出赋默认值（不写存储器、不写寄存器、
+   PC+4），所以不需要在几十个分支里逐个兜底。
+3. **一个 `always @(posedge clk or negedge rst_n)`**：复位清 PC 和 32 个寄存器；
+   正常时 `pc <= pc_next`、`if (rf_we && rd != 0) regs[rd] <= wb`；`halt=1` 时整体冻结。
+
+几个实现细节：
+
+- `x0` 恒为 0：读的时候 `(rs1==0) ? 0 : regs[rs1]`，写的时候 `rd != 0` 才写。
+- 取数对齐：`lane = drdata >> {daddr[1:0], 3'b000}`，`lb/lbu/lh/lhu` 都从 `lane` 取低位，
+  `lb/lh` 再用 `{{24{lane[7]}}, ...}` 做符号扩展。
+- 存数字节使能：`sb` 用 `4'b0001 << daddr[1:0]`，`sh` 用 `daddr[1] ? 4'b1100 : 4'b0011`，
+  写数据用 `{4{rs2_v[7:0]}}` 复制到 4 个 lane，由 `dwstrb` 选。
+- 未实现的 opcode 落到 `default:`，什么都不做，等于 NOP，不会跑飞成未知状态。
+- `jalr` 目标 `(rs1_v + imm_i) & ~1`（清最低位）。
+
+### 4.2 `rtl/mem.v` —— 存储器 + MMIO
+
+- 指令端口和数据端口分开（哈佛结构），读都是组合逻辑，写只在时钟上升沿发生。
+- RAM：`0x0000_0000` 起 64KB，按字节使能整字回写：
+  `ram[a] <= (ram[a] & ~mask) | (dwdata & mask)`，`mask` 由 `dwstrb` 复制成 32 位。
+- 指令地址越界返回 `0x0000_0013`（`addi x0,x0,0`，即 NOP），数据越界返回 0。
+- MMIO：
+  - 写 `0x1000_0000` → `tx_valid` 打一拍，testbench 打出字符（模拟 UART TX）。
+  - 写 `0x1000_0004` → `exited=1`，`exit_code=dwdata`，testbench 结束仿真。
+
+### 4.3 `sim/tb_cpu.v` / `sim/trace_tb.v`
+
+- `tb_cpu.v`：用 `$value$plusargs("hex=%s")` 取程序路径，用 `$fopen/$fscanf` 手工把 hex 读进
+  `u_mem.ram`，复位 3 拍后放开，`wait(exited)` 结束；带 20 万拍超时保护，打印退出码和总周期数。
+- `trace_tb.v`：每拍打印 `pc / inst / dwe / daddr / dwdata / dwstrb / drdata / x10 / x11`，
+  `+max=N` 限制拍数。定位 bug 基本全靠它。
+
+### 4.4 `tools/asm.py` —— 极简汇编器
+
+为什么自己写：你机器上没有 RISC-V 交叉编译器，而 MVP 只需要几十条指令，
+写一个 400 行的 Python 汇编器比装 300MB 工具链划算。
+
+流程：**拆行 → 伪指令展开 → 第一遍算标签地址 → 第二遍编码**。
+
+- 支持 RV32I 基础整数指令 + 伪指令 `li / la / mv / nop / j / jr / ret / call / beqz / bnez`。
+- 支持 `.text .data .word .byte .string/.asciz .align`。
+- 操作数可以用 `label+4` 这类表达式，`.` 表示当前指令地址。
+- `%hi(x)` / `%lo(x)` 自带**进位补偿**：`hi = ((x + 0x800) >> 12)`，`lo = x - hi*4096`，
+  所以 `li a0, 0xDEADBEEF`、`li a1, 0x889955BB` 这种数也能正确装进寄存器。
+- `la rd, sym` 展开成 `auipc rd, %hi(sym-.)` + `addi rd, rd, %lo(sym-.+4)`，即 PC 相对寻址。
+- 输出是 `$fscanf` 能读的 hex，每行一个 32bit 小端字。
+
+### 4.5 `sw/demo.S` 和 `sw/test.S`
+
+- `demo.S`：用 `lbu` 循环把字符串逐字节 `sb` 到 MMIO 打印；再算 `sum(1..10)`，与 55 比较，
+  把差值作为退出码（0 = 通过）。
+- `test.S`：32 项自测（含 `srai` 负数、`sltu` 无符号、`lb` 符号扩展、`sh/sb` 字节使能、
+  6 种分支跳/不跳、`lui` 与 `li` 大立即数）。通过子程序 `check`（用 `jal/jalr/ret` 调用）比较，
+  失败就打印 `T<序号> got=0x... exp=0x...` 并让 `t5` 加一，
+  最后打印 `fail=0x........` 并以它作为退出码。
+
+---
+
+## 5. MMIO 约定
+
+| 地址 | 读 | 写 |
+|---|---|---|
+| `0x0000_0000` ~ `0x0000_FFFF` | 存储器内容 | 存储器内容（支持 sb/sh/sw） |
+| `0x1000_0000` | 0 | 打印 `dwdata[7:0]` 一个字符 |
+| `0x1000_0004` | 0 | 退出，`exit_code = dwdata` |
+
+---
+
+## 6. 支持的指令
+
+| 类别 | 指令 |
+|---|---|
+| U 型 | `lui` `auipc` |
+| 跳转 | `jal` `jalr` |
+| 分支 | `beq` `bne` `blt` `bge` `bltu` `bgeu` |
+| 取数 | `lb` `lh` `lw` `lbu` `lhu` |
+| 存数 | `sb` `sh` `sw` |
+| 立即数运算 | `addi` `slti` `sltiu` `xori` `ori` `andi` `slli` `srli` `srai` |
+| 寄存器运算 | `add` `sub` `sll` `slt` `sltu` `xor` `srl` `sra` `or` `and` |
+| 伪指令 | `li` `la` `mv` `nop` `j` `jr` `ret` `call` `beqz` `bnez` |
+
+
+---
+
+## 7. 过程中遇到的问题（踩坑记录）
+
+### ① 没有 RISC-V 工具链
+`which riscv*-gcc` 全空，`clang --print-targets` 也只有 aarch64/arm/x86，没有 riscv 后端。
+→ 不自建工具链，改**自写 `tools/asm.py`**，直接从 `.S` 生成 hex。代价是只支持我用到的语法子集。
+
+### ② Python 字符串格式化把 `%hi(` 当成格式符
+`'%hi(%s)' % s` 直接抛 `TypeError: %i format: a number is required`。
+→ 改成字符串拼接 `'%hi(' + s + ')'`。
+
+### ③ `exited` 未初始化 → PC 永远不动（最隐蔽的一个）
+现象：编译通过，但仿真一直 `[timeout] PC=00000000`，PC 从复位后就不前进。
+原因：CPU 的 `halt` 接的是 `mem.exited`，而 `reg exited` 在 Verilog 里初值是 `x`，
+于是 `if (!halt)` 里 `halt=x` → 条件为假 → `pc <= pc_next` 永不执行。
+→ 在 `mem.v` 里加 `initial begin exited = 0; exit_code = 0; end`。
+（这类"仿真专用初值"是行为级代码的常见做法，综合时会被忽略。）
+
+### ④ `%lo()` 的进位补偿写错
+最初的实现是 `lo = v & 0xFFF` 再按 12bit 符号扩展，等价于假设 `hi = v & 0xFFFFF000`。
+但 `hi` 是**加 0x800 进位后**算的，于是 `0xFFFFAABB`、`0xDEADBEEF` 这种"低 12 位 ≥ 0x800"
+的值会多加一次 0x1000。
+→ 改成先算 `hi_val = ((v + 0x800) >> 12) << 12`，再 `lo = v - hi_val`（必落在 [-2048, 2047]）。
+
+### ⑤ `?:` 让 `$signed() >>>` 退化成逻辑右移（Verilog 陷阱）
+现象：`srai a0, a0, 2` 对 `0xFFFFFFF0` 得到 `0x3FFFFFFC`（逻辑右移的结果）。
+CPU 里写的是 `wb = funct7[5] ? ($signed(rs1_v) >>> imm_i[4:0]) : (rs1_v >> imm_i[4:0]);`
+—— 按 Verilog 语义，`?:` 两个分支有一个无符号，整个表达式就是无符号上下文，
+`signed >>>` 的符号性被覆盖掉了。单独写 `y = $signed(a) >>> 2;` 是对的，放进 `?:` 就错。
+→ 改成 `if (funct7[5]) ... else ...` 两个独立赋值语句。
+
+### ⑥ `lui` 操作数语义搞错
+`lui a0, 0x12345` 的 0x12345 是 **20 位立即数**，要左移 12 位；我先按"完整 32 位值"处理，
+得到 `0x00012000`（应为 `0x12345000`）。
+→ 编码时统一 `enc_u((imm & 0xFFFFF) << 12)`，同时把 `%hi()` 的返回值也改成 20 位形式，
+保持 `lui rd, %hi(x)` 和 `li` 两套用法一致。
+
+### ⑦ `$readmemh` 的噪音警告
+`$readmemh` 读比 RAM 小的文件时会刷 `Not enough words in the file for the requested range`，
+看着像错误。→ testbench 改用 `$fopen` + `$fscanf("%h")` 逐字读取，顺便打印实际载入的字数。
+
+### 调试方法
+全靠 `sim/trace_tb.v` 逐拍打印 PC/指令/访存信号，配合 `test.S` 里"失败就打印序号和期望值"
+的 `check` 子程序，两次就把问题从"2 项失败"缩到具体指令。
+
+---
+
+## 8. 已知限制 / 下一步
+
+- **单周期**：一拍执行一条指令，关键路径长，频率上不去。下一步可以做五级流水（IF/ID/EX/MEM/WB）+ 前递/停顿。
+- **无异常/中断/CSR**：所以没有 `ecall`，退出用 MMIO 而不是 `tohost`。
+- **无 M 扩展**：没有 `mul/div`，也没有 cache。
+- **不兼容 riscv-tests**：那套测试需要 CSR、`tohost`、`ecall` 支持。
+- **想跑 C 代码**：`brew install riscv64-elf-gcc`，加一个 `start.S`（设置 sp、调用 `main`、最后写退出 MMIO）
+  和一个链接脚本（`.text` 放在 0x0），再补 `ecall` 支持即可；汇编器和 CPU 主体不用动。
+- **想看波形**：`brew install --cask gtkwave`，tb 里加
+  `initial begin $dumpfile("build/wave.vcd"); $dumpvars(0, tb); end`，再跑 `gtkwave build/wave.vcd`。
+
+---
+
+## 9. 验证结论
+
+| 项目 | 结果 |
+|---|---|
+| `make run`（Hello + 算术自检） | ✅ 输出 `Hello, RISC-V!` / `sum(1..10) = 55  OK`，退出码 0，222 拍 |
+| `make test`（32 项指令自测） | ✅ `fail=0x00000000`，退出码 0，388 拍 |
+| 覆盖指令 | 上表全部基础整数指令 + 10 条伪指令 |
+| 未验证 | M/A/F/D/C 扩展、CSR、异常、流水线、实际综合/时序 |
+
+不支持：`fence` / `fence.i` / `ecall` / `ebreak` / CSR / M 扩展（`mul/div`）/ A / F / D / C 扩展。
+
